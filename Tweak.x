@@ -1,0 +1,502 @@
+// WABotox: keeps WhatsApp / WhatsApp Business young on older iOS versions.
+// Loaded into WhatsApp and WhatsApp Business only (see WABotox.plist).
+//
+// OS primitives: the version is spoofed only when the CALLER is code that ships
+//          inside the app bundle (main binary, SharedModules, bundled frameworks).
+//          System frameworks keep seeing the real OS.
+// App hooks: WhatsApp-specific reporting setters and the expired-build state machine.
+// Truthful on purpose: __availability_version_check, _swift_stdlib_operatingSystemVersion,
+//          kern.osproductversion (only consumer is an availability probe), and the
+//          METAAvailability / METAOSBuildIsAtLeast helpers.
+//
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <sys/sysctl.h>
+#import <sys/utsname.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <string.h>
+#import <stdatomic.h>
+#import <substrate.h>
+#if __has_feature(ptrauth_calls)
+#import <ptrauth.h>
+#endif
+
+#ifndef WAB_VERSION
+#define WAB_VERSION "27.2.1"
+#endif
+#ifndef WAB_BUILD
+#define WAB_BUILD "24B156"
+#endif
+#ifndef WAB_DARWIN
+#define WAB_DARWIN "27.2.0"
+#endif
+
+#pragma mark - State
+
+static BOOL gSpoof;        // report the fake OS (only when the real OS is older)
+static NSOperatingSystemVersion gFake;
+static NSString *gFakeVersion;  // "27.2.1"
+static NSString *gFakeBuild;    // "24B156"
+static char gFakeBuildC[32];
+static char gFakeDarwinC[32];
+static __thread int gTruth;     // >0 while an availability helper runs
+
+#pragma mark - Caller filtering
+
+enum { WABCallerApp = 1, WABCallerCFNetwork = 2 };
+typedef struct { uintptr_t lo, hi; int kind; } WABRange;
+#define WAB_MAX_RANGES 96
+static WABRange gRanges[WAB_MAX_RANGES];
+static _Atomic int gRangeCount;
+static char gBundleDir[PATH_MAX];
+static size_t gBundleDirLen;
+
+// dyld may report the same file as /private/var/… or /var/…
+static const char *WABNormPath(const char *p) {
+	return (p && strncmp(p, "/private/var/", 13) == 0) ? p + 8 : p;
+}
+
+static void WABImageAdded(const struct mach_header *mh, intptr_t slide) {
+	Dl_info info;
+	if (!dladdr(mh, &info) || !info.dli_fname) return;
+	Dl_info me;
+	if (dladdr((void *)&WABImageAdded, &me) && me.dli_fbase == (void *)mh) return;
+
+	const char *path = WABNormPath(info.dli_fname);
+	int kind = 0;
+	if (gBundleDirLen && strncmp(path, gBundleDir, gBundleDirLen) == 0 && path[gBundleDirLen] == '/')
+		kind = WABCallerApp;
+	else if (strstr(info.dli_fname, "/CFNetwork.framework/CFNetwork"))
+		kind = WABCallerCFNetwork;
+	if (!kind) return;
+
+	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+	if (mh64->magic != MH_MAGIC_64) return;
+	const struct load_command *lc = (const struct load_command *)(mh64 + 1);
+	for (uint32_t i = 0; i < mh64->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+		if (strcmp(seg->segname, "__TEXT") != 0) continue;
+		int n = atomic_load(&gRangeCount);
+		if (n >= WAB_MAX_RANGES) return;
+		gRanges[n].lo = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+		gRanges[n].hi = gRanges[n].lo + (uintptr_t)seg->vmsize;
+		gRanges[n].kind = kind;
+		atomic_store(&gRangeCount, n + 1);
+		return;
+	}
+}
+
+static inline int WABCallerKind(void *ra) {
+#if __has_feature(ptrauth_calls)
+	ra = ptrauth_strip(ra, ptrauth_key_return_address);
+#endif
+	uintptr_t a = (uintptr_t)ra;
+	int n = atomic_load(&gRangeCount);
+	for (int i = 0; i < n; i++)
+		if (a >= gRanges[i].lo && a < gRanges[i].hi) return gRanges[i].kind;
+	return 0;
+}
+
+#define WAB_FROM(mask) (gSpoof && gTruth == 0 && (WABCallerKind(__builtin_return_address(0)) & (mask)))
+#define WAB_FROM_APP() WAB_FROM(WABCallerApp)
+
+#pragma mark - Helpers
+
+static int WABWriteString(const char *s, void *oldp, size_t *oldlenp) {
+	size_t need = strlen(s) + 1;
+	if (!oldlenp) return 0;
+	if (!oldp) { *oldlenp = need; return 0; }
+	if (*oldlenp < need) {
+		memcpy(oldp, s, *oldlenp);
+		errno = ENOMEM;
+		return -1;
+	}
+	memcpy(oldp, s, need);
+	*oldlenp = need;
+	return 0;
+}
+
+// "Darwin Kernel Version 21.6.0: ..." -> "Darwin Kernel Version 27.2.0: ..."
+static void WABRewriteKernelVersion(char *buf, size_t cap) {
+	static const char prefix[] = "Darwin Kernel Version ";
+	char *p = strstr(buf, prefix);
+	if (!p) return;
+	p += sizeof(prefix) - 1;
+	char *end = p;
+	while (*end && *end != ':' && *end != ' ') end++;
+	char tail[512];
+	strlcpy(tail, end, sizeof(tail));
+	size_t room = cap - (size_t)(p - buf);
+	snprintf(p, room, "%s%s", gFakeDarwinC, tail);
+}
+
+static BOOL WABIsSystemVersionDict(CFTypeRef obj) {
+	if (!obj || CFGetTypeID(obj) != CFDictionaryGetTypeID()) return NO;
+	CFDictionaryRef d = (CFDictionaryRef)obj;
+	return CFDictionaryContainsKey(d, CFSTR("ProductVersion")) && CFDictionaryContainsKey(d, CFSTR("ProductBuildVersion"));
+}
+
+static NSComparisonResult WABCompare(NSOperatingSystemVersion a, NSOperatingSystemVersion b) {
+	if (a.majorVersion != b.majorVersion) return a.majorVersion < b.majorVersion ? NSOrderedAscending : NSOrderedDescending;
+	if (a.minorVersion != b.minorVersion) return a.minorVersion < b.minorVersion ? NSOrderedAscending : NSOrderedDescending;
+	if (a.patchVersion != b.patchVersion) return a.patchVersion < b.patchVersion ? NSOrderedAscending : NSOrderedDescending;
+	return NSOrderedSame;
+}
+
+#pragma mark - C primitives
+
+static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
+static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+	if (name && !newp && gSpoof && gTruth == 0) {
+		int kind = WABCallerKind(__builtin_return_address(0));
+		if (kind & WABCallerApp) {
+			if (strcmp(name, "kern.osversion") == 0) return WABWriteString(gFakeBuildC, oldp, oldlenp);
+			if (strcmp(name, "kern.osrelease") == 0) return WABWriteString(gFakeDarwinC, oldp, oldlenp);
+			if (strcmp(name, "kern.version") == 0) {
+				char buf[512] = {0};
+				size_t len = sizeof(buf) - 1;
+				if (orig_sysctlbyname(name, buf, &len, NULL, 0) == 0) {
+					WABRewriteKernelVersion(buf, sizeof(buf));
+					return WABWriteString(buf, oldp, oldlenp);
+				}
+			}
+		} else if ((kind & WABCallerCFNetwork) && strcmp(name, "kern.osrelease") == 0) {
+			return WABWriteString(gFakeDarwinC, oldp, oldlenp);
+		}
+	}
+	return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+}
+
+static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t);
+static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+	if (name && namelen == 2 && name[0] == CTL_KERN && !newp && gSpoof && gTruth == 0) {
+		int kind = WABCallerKind(__builtin_return_address(0));
+		if (kind & WABCallerApp) {
+			if (name[1] == KERN_OSVERSION) return WABWriteString(gFakeBuildC, oldp, oldlenp);
+			if (name[1] == KERN_OSRELEASE) return WABWriteString(gFakeDarwinC, oldp, oldlenp);
+			if (name[1] == KERN_VERSION) {
+				char buf[512] = {0};
+				size_t len = sizeof(buf) - 1;
+				if (orig_sysctl(name, namelen, buf, &len, NULL, 0) == 0) {
+					WABRewriteKernelVersion(buf, sizeof(buf));
+					return WABWriteString(buf, oldp, oldlenp);
+				}
+			}
+		} else if ((kind & WABCallerCFNetwork) && name[1] == KERN_OSRELEASE) {
+			return WABWriteString(gFakeDarwinC, oldp, oldlenp);
+		}
+	}
+	return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+}
+
+static int (*orig_uname)(struct utsname *);
+static int hook_uname(struct utsname *u) {
+	int r = orig_uname(u);
+	if (r == 0 && u && WAB_FROM(WABCallerApp | WABCallerCFNetwork)) {
+		strlcpy(u->release, gFakeDarwinC, sizeof(u->release));
+		WABRewriteKernelVersion(u->version, sizeof(u->version));
+	}
+	return r;
+}
+
+// SharedModules reads SystemVersion.plist through CFReadStream + CFPropertyListCreateWithData.
+static CFPropertyListRef (*orig_CFPropertyListCreateWithData)(CFAllocatorRef, CFDataRef, CFOptionFlags, CFPropertyListFormat *, CFErrorRef *);
+static CFPropertyListRef hook_CFPropertyListCreateWithData(CFAllocatorRef alloc, CFDataRef data, CFOptionFlags opts, CFPropertyListFormat *fmt, CFErrorRef *err) {
+	CFPropertyListRef r = orig_CFPropertyListCreateWithData(alloc, data, opts, fmt, err);
+	if (r && WAB_FROM_APP() && WABIsSystemVersionDict(r)) {
+		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(alloc, 0, (CFDictionaryRef)r);
+		if (m) {
+			CFDictionarySetValue(m, CFSTR("ProductVersion"), (__bridge CFStringRef)gFakeVersion);
+			CFDictionarySetValue(m, CFSTR("ProductBuildVersion"), (__bridge CFStringRef)gFakeBuild);
+			CFRelease(r);
+			return m;
+		}
+	}
+	return r;
+}
+
+#pragma mark - Availability helpers stay truthful
+
+typedef long (*WABGenericFn)(long, long, long, long, long, long, long, long);
+static WABGenericFn orig_METAAvailability;
+static long hook_METAAvailability(long a, long b, long c, long d, long e, long f, long g, long h) {
+	gTruth++;
+	long r = orig_METAAvailability(a, b, c, d, e, f, g, h);
+	gTruth--;
+	return r;
+}
+static WABGenericFn orig_METAOSBuildIsAtLeast;
+static long hook_METAOSBuildIsAtLeast(long a, long b, long c, long d, long e, long f, long g, long h) {
+	gTruth++;
+	long r = orig_METAOSBuildIsAtLeast(a, b, c, d, e, f, g, h);
+	gTruth--;
+	return r;
+}
+
+// Never patch a symbol that is only a `b <shared stub>` thunk: the target is folded with unrelated code.
+static BOOL WABHookExport(const char *symbol, void *replacement, void **orig) {
+	void *p = dlsym(RTLD_DEFAULT, symbol);
+	if (!p) return NO;
+#if __has_feature(ptrauth_calls)
+	uint32_t insn = *(const uint32_t *)ptrauth_strip(p, ptrauth_key_function_pointer);
+#else
+	uint32_t insn = *(const uint32_t *)p;
+#endif
+	if ((insn & 0xFC000000) == 0x14000000) return NO;
+	MSHookFunction(p, replacement, orig);
+	return YES;
+}
+
+#pragma mark - Foundation / UIKit primitives
+
+%hook NSProcessInfo
+- (NSOperatingSystemVersion)operatingSystemVersion {
+	if (WAB_FROM_APP()) return gFake;
+	return %orig;
+}
+- (NSString *)operatingSystemVersionString {
+	if (WAB_FROM_APP()) return [NSString stringWithFormat:@"Version %@ (Build %@)", gFakeVersion, gFakeBuild];
+	return %orig;
+}
+- (BOOL)isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version {
+	if (WAB_FROM_APP()) return WABCompare(gFake, version) != NSOrderedAscending;
+	return %orig;
+}
+%end
+
+%hook UIDevice
+- (NSString *)systemVersion {
+	if (WAB_FROM_APP()) return gFakeVersion;
+	return %orig;
+}
+%end
+
+%hook NSDictionary
++ (id)dictionaryWithContentsOfFile:(NSString *)path {
+	id r = %orig;
+	if (r && WAB_FROM_APP() && WABIsSystemVersionDict((__bridge CFTypeRef)r)) {
+		NSMutableDictionary *m = [r mutableCopy];
+		m[@"ProductVersion"] = gFakeVersion;
+		m[@"ProductBuildVersion"] = gFakeBuild;
+		return m;
+	}
+	return r;
+}
++ (id)dictionaryWithContentsOfURL:(NSURL *)url {
+	id r = %orig;
+	if (r && WAB_FROM_APP() && WABIsSystemVersionDict((__bridge CFTypeRef)r)) {
+		NSMutableDictionary *m = [r mutableCopy];
+		m[@"ProductVersion"] = gFakeVersion;
+		m[@"ProductBuildVersion"] = gFakeBuild;
+		return m;
+	}
+	return r;
+}
+%end
+
+// The server can push an earlier expiration date (<client_expiration t=.../>); it is kept in
+// preferences under this key and read back at launch. Pretend it was never stored.
+%hook NSUserDefaults
+- (id)objectForKey:(NSString *)key {
+	if (key.length == 33 && [key isEqualToString:@"appExpirationDeviceDateFromServer"]) return nil;
+	return %orig;
+}
+%end
+
+#pragma mark - WhatsApp-specific hooks
+
+// Looks only at method lists, so it neither messages the class nor runs +initialize.
+static Method WABFindMethod(Class cls, SEL sel, Class *owner) {
+	for (Class c = cls; c; c = class_getSuperclass(c)) {
+		unsigned int n = 0;
+		Method *list = class_copyMethodList(c, &n);
+		Method found = NULL;
+		for (unsigned int i = 0; i < n; i++)
+			if (method_getName(list[i]) == sel) { found = list[i]; break; }
+		free(list);
+		if (found) { if (owner) *owner = c; return found; }
+	}
+	return NULL;
+}
+
+static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolve, id (^make)(IMP orig, SEL sel)) {
+	Class cls = objc_getClass(className);
+	if (!cls) return NO;
+	SEL sel = sel_registerName(selName);
+	Method m = WABFindMethod(cls, sel, NULL);
+	if (!m && allowResolve) m = class_getInstanceMethod(cls, sel);  // lets GPB resolve dynamic accessors
+	if (!m) return NO;
+	IMP orig = method_getImplementation(m);
+	IMP repl = imp_implementationWithBlock(make(orig, sel));
+	if (!class_addMethod(cls, sel, repl, method_getTypeEncoding(m))) method_setImplementation(m, repl);
+	return YES;
+}
+
+static void WABInstallExpiryHooks(void) {
+	id (^returnNO)(IMP, SEL) = ^id(IMP orig, SEL sel) { return ^BOOL(id self) { return NO; }; };
+	id (^noop0)(IMP, SEL) = ^id(IMP orig, SEL sel) { return ^(id self) {}; };
+	id (^noop1)(IMP, SEL) = ^id(IMP orig, SEL sel) { return ^(id self, id a) {}; };
+	id (^noop2)(IMP, SEL) = ^id(IMP orig, SEL sel) { return ^(id self, id a, id b) {}; };
+
+	// The flag: set at launch when now > expiration date, or on login failure code 405.
+	WABSwap("WARootViewControllerInitializationManager", "isBuildExpired", NO, returnNO);
+	WABSwap("WARootViewControllerInitializationManager", "setBuildExpiredByServer", NO, noop0);
+	WABSwap("WARootViewController", "isBuildExpired", NO, returnNO);
+	WABSwap("WhatsAppAppDelegate", "isBuildExpired", NO, returnNO);
+	WABSwap("WhatsAppAppDelegate", "setBuildExpiredByServer", NO, noop0);
+
+	// The lockout screen: root state 12 -> WAExpiredBuildViewController.
+	WABSwap("WARootViewController", "transitionToExpiredBuildStateIfNeeded", NO, noop0);
+	WABSwap("WARootViewController", "transitionToState:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, NSInteger state) {
+			if (state == 12) return;
+			((void (*)(id, SEL, NSInteger))orig)(self, sel, state);
+		};
+	});
+	WABSwap("WARootViewController", "transitionToState:onLogoutTransitionCompletion:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, NSInteger state, id completion) {
+			if (state == 12) return;
+			((void (*)(id, SEL, NSInteger, id))orig)(self, sel, state, completion);
+		};
+	});
+
+	// Nags: "N days to expiration" warning and the OS deprecation banner.
+	WABSwap("WARootViewController", "showWarningIfBuildExpiredFrom:", NO, noop1);
+	WABSwap("WARootViewController", "showWarningIfBuildExpiredFrom:appExpirationDate:", NO, noop2);
+	WABSwap("WADeprecationBanner", "isEligible", NO, returnNO);
+}
+
+#pragma mark - Jailbreak reporting
+
+static long hook_ReturnZero(long a, long b, long c, long d, long e, long f, long g, long h) { return 0; }
+static WABGenericFn orig_METADeviceAppearsJailbroken;
+static WABGenericFn orig_WAJailbreakFastCheck;
+
+static char WABReturnType(const char *className, const char *selName) {
+	Class cls = objc_getClass(className);
+	Method m = cls ? WABFindMethod(cls, sel_registerName(selName), NULL) : NULL;
+	if (!m) return 0;
+	char buf[8] = {0};
+	method_getReturnType(m, buf, sizeof(buf));
+	return buf[0];
+}
+
+static void WABInstallJailbreakHooks(void) {
+	id (^returnNO)(IMP, SEL) = ^id(IMP orig, SEL sel) { return ^BOOL(id self) { return NO; }; };
+
+	// Daily telemetry flag (a double in this build).
+	if (WABReturnType("WamEventDaily", "iphone_jailbroken") == 'd')
+		WABSwap("WamEventDaily", "iphone_jailbroken", NO, ^id(IMP orig, SEL sel) { return ^double(id self) { return 0; }; });
+	Class daily = objc_getClass("WamEventDaily");
+	Method setter = daily ? WABFindMethod(daily, sel_registerName("setIphone_jailbroken:"), NULL) : NULL;
+	if (setter) {
+		char *arg = method_copyArgumentType(setter, 2);
+		if (arg && arg[0] == 'd')
+			WABSwap("WamEventDaily", "setIphone_jailbroken:", NO, ^id(IMP orig, SEL sel) {
+				return ^(id self, double v) { ((void (*)(id, SEL, double))orig)(self, sel, 0); };
+			});
+		free(arg);
+	}
+
+	// Log uploads, and the switch that gates the "jailbroken device not supported" alert.
+	WABSwap("WALogUploaderContextDependencies", "isDeviceJailbroken", NO, returnNO);
+	if (WABReturnType("WAABProperties", "wa_ios_jailbreak_detection_enabled") == 'B')
+		WABSwap("WAABProperties", "wa_ios_jailbreak_detection_enabled", NO, returnNO);
+
+	// Meta analytics check.
+	WABHookExport("METADeviceAppearsJailbroken", (void *)hook_ReturnZero, (void **)&orig_METADeviceAppearsJailbroken);
+	// WhatsApp's own check. WAGetIsDeviceJailbroken is a branch thunk to this disguised export, which
+	// returns a flag cached from opendir("/bin"). Hook the real function, never the thunk.
+	WABHookExport("WADeferredCheckMethodExistsInClassFastCheck", (void *)hook_ReturnZero, (void **)&orig_WAJailbreakFastCheck);
+}
+
+static void WABInstallReportingHooks(BOOL allowResolve) {
+	id (^setVersion)(IMP, SEL) = ^id(IMP orig, SEL sel) {
+		return ^(id self, id value) {
+			((void (*)(id, SEL, id))orig)(self, sel, gFakeVersion);
+		};
+	};
+	id (^setBuild)(IMP, SEL) = ^id(IMP orig, SEL sel) {
+		return ^(id self, id value) {
+			((void (*)(id, SEL, id))orig)(self, sel, gFakeBuild);
+		};
+	};
+	static BOOL done[3];
+	// Login payload (XMPP ClientPayload.UserAgent).
+	if (!done[0]) done[0] = WABSwap("WAPBClientPayload_UserAgent", "setOsVersion:", allowResolve, setVersion);
+	if (!done[1]) done[1] = WABSwap("WAPBClientPayload_UserAgent", "setOsBuildNumber:", allowResolve, setBuild);
+	// Daily telemetry event.
+	if (!done[2]) done[2] = WABSwap("WamEventDaily", "setOs_build_number:", allowResolve, setBuild);
+}
+
+#pragma mark - Init
+
+static void WABLoadConfig(void) {
+	NSString *version = @WAB_VERSION, *build = @WAB_BUILD, *darwin = @WAB_DARWIN;
+
+	NSArray<NSString *> *parts = [version componentsSeparatedByString:@"."];
+	gFake.majorVersion = parts.count > 0 ? parts[0].integerValue : 0;
+	gFake.minorVersion = parts.count > 1 ? parts[1].integerValue : 0;
+	gFake.patchVersion = parts.count > 2 ? parts[2].integerValue : 0;
+	gFakeVersion = version;
+	gFakeBuild = build;
+	strlcpy(gFakeBuildC, build.UTF8String, sizeof(gFakeBuildC));
+	strlcpy(gFakeDarwinC, darwin.UTF8String, sizeof(gFakeDarwinC));
+
+	// Only ever raise the version; on a newer real OS leave reporting alone.
+	NSOperatingSystemVersion real = [[NSProcessInfo processInfo] operatingSystemVersion];
+	gSpoof = gFake.majorVersion > 0 && WABCompare(real, gFake) == NSOrderedAscending;
+}
+
+%ctor {
+	@autoreleasepool {
+		// Not _dyld_get_image_name(0): with a jailbreak's injected loader, image 0 is not the app.
+		char exeBuf[PATH_MAX];
+		uint32_t exeLen = sizeof(exeBuf);
+		const char *exe = _NSGetExecutablePath(exeBuf, &exeLen) == 0 ? exeBuf : NSBundle.mainBundle.executablePath.fileSystemRepresentation;
+		if (exe) {
+			strlcpy(gBundleDir, exe, sizeof(gBundleDir));
+			// Use the containing .app so extensions (…/X.app/PlugIns/Y.appex/Y) also match X.app/Frameworks.
+			char *app = strstr(gBundleDir, ".app/");
+			if (app) {
+				app[4] = '\0';
+			} else {
+				char *slash = strrchr(gBundleDir, '/');
+				if (slash) *slash = '\0';
+			}
+			const char *norm = WABNormPath(gBundleDir);
+			if (norm != gBundleDir) memmove(gBundleDir, norm, strlen(norm) + 1);
+			gBundleDirLen = strlen(gBundleDir);
+		}
+
+		WABLoadConfig();
+		%init;
+
+		_dyld_register_func_for_add_image(WABImageAdded);
+
+		if (gSpoof) {
+			MSHookFunction((void *)sysctlbyname, (void *)hook_sysctlbyname, (void **)&orig_sysctlbyname);
+			MSHookFunction((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
+			MSHookFunction((void *)uname, (void *)hook_uname, (void **)&orig_uname);
+			MSHookFunction((void *)CFPropertyListCreateWithData, (void *)hook_CFPropertyListCreateWithData,
+			               (void **)&orig_CFPropertyListCreateWithData);
+
+			WABHookExport("METAAvailabilityIsIOSVersionEquivalentAvailable", (void *)hook_METAAvailability, (void **)&orig_METAAvailability);
+			WABHookExport("METAOSBuildIsAtLeastiOSMajorVersion", (void *)hook_METAOSBuildIsAtLeast, (void **)&orig_METAOSBuildIsAtLeast);
+
+			// Resolve the protobuf accessors now so the first login is covered; retry once the app is running.
+			WABInstallReportingHooks(YES);
+			dispatch_async(dispatch_get_main_queue(), ^{ WABInstallReportingHooks(YES); });
+		}
+		WABInstallExpiryHooks();
+		WABInstallJailbreakHooks();
+	}
+}
