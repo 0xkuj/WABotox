@@ -38,6 +38,12 @@
 #define WAB_DARWIN "27.2.0"
 #endif
 
+// CFNetwork build that ships with the reported iOS; it appears in the system default user agent
+// ("<app>/<build> CFNetwork/<this> Darwin/<WAB_DARWIN>") and maps one-to-one to an iOS release.
+#ifndef WAB_CFNETWORK
+#define WAB_CFNETWORK "3896.200.52"
+#endif
+
 #pragma mark - State
 
 static BOOL gSpoof;        // report the fake OS (only when the real OS is older)
@@ -46,7 +52,10 @@ static NSString *gFakeVersion;  // "27.2.1"
 static NSString *gFakeBuild;    // "24B156"
 static char gFakeBuildC[32];
 static char gFakeDarwinC[32];
+static CFStringRef gFakeCFNetworkVersion;
 static __thread int gTruth;     // >0 while an availability helper runs
+// For the in-app browser user agent ("CPU iPhone OS 17_1_1"), which WebKit builds itself.
+static NSString *gRealDotted, *gRealUnderscored, *gFakeUnderscored;
 
 #pragma mark - Caller filtering
 
@@ -221,6 +230,18 @@ static CFPropertyListRef hook_CFPropertyListCreateWithData(CFAllocatorRef alloc,
 		}
 	}
 	return r;
+}
+
+// CFNetwork builds its default user agent from its own bundle version; keep it consistent with the
+// reported Darwin version. Only CFNetwork asking about the CFNetwork bundle is affected.
+static CFTypeRef (*orig_CFBundleGetValueForInfoDictionaryKey)(CFBundleRef, CFStringRef);
+static CFTypeRef hook_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, CFStringRef key) {
+	if (bundle && key && gFakeCFNetworkVersion && WAB_FROM(WABCallerCFNetwork) && CFEqual(key, kCFBundleVersionKey)) {
+		CFStringRef ident = CFBundleGetIdentifier(bundle);
+		if (ident && CFEqual(ident, CFSTR("com.apple.CFNetwork")))
+			return gFakeCFNetworkVersion;
+	}
+	return orig_CFBundleGetValueForInfoDictionaryKey(bundle, key);
 }
 
 #pragma mark - Availability helpers stay truthful
@@ -437,10 +458,77 @@ static void WABInstallReportingHooks(BOOL allowResolve) {
 	if (!done[2]) done[2] = WABSwap("WamEventDaily", "setOs_build_number:", allowResolve, setBuild);
 }
 
+#pragma mark - In-app browser user agent
+
+// WKWebView's default user agent is produced by WebKit (system code), so the caller-filtered
+// primitives never see it. Give every web view an explicit user agent with the reported version,
+// and rewrite any the app sets itself.
+static NSString *WABFixUserAgent(NSString *ua) {
+	if (!gSpoof || ![ua isKindOfClass:[NSString class]] || !ua.length) return ua;
+	NSString *out = [ua stringByReplacingOccurrencesOfString:[@"OS " stringByAppendingString:gRealUnderscored]
+	                                              withString:[@"OS " stringByAppendingString:gFakeUnderscored]];
+	out = [out stringByReplacingOccurrencesOfString:[@"OS " stringByAppendingString:gRealDotted]
+	                                     withString:[@"OS " stringByAppendingString:gFakeVersion]];
+	return out;
+}
+
+static NSString *WABDefaultWebUserAgent(id configuration) {
+	NSString *app = nil;
+	@try { app = [configuration valueForKey:@"applicationNameForUserAgent"]; } @catch (id ex) {}
+	if (![app isKindOfClass:[NSString class]] || !app.length) app = @"Mobile/15E148";
+	BOOL pad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+	return [NSString stringWithFormat:@"Mozilla/5.0 (%@ %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) %@",
+	                                  pad ? @"iPad; CPU OS" : @"iPhone; CPU iPhone OS", gFakeUnderscored, app];
+}
+
+static void WABApplyWebUserAgent(id webView, id configuration) {
+	if (!webView || !gSpoof) return;
+	@try {
+		NSString *current = [webView valueForKey:@"customUserAgent"];
+		if (![current isKindOfClass:[NSString class]] || !current.length)
+			[webView setValue:WABDefaultWebUserAgent(configuration) forKey:@"customUserAgent"];
+	} @catch (id ex) {}
+}
+
+static void WABInstallWebViewHooks(void) {
+	static BOOL done[3];
+	if (!done[0]) done[0] = WABSwap("WKWebView", "initWithFrame:configuration:", NO, ^id(IMP orig, SEL sel) {
+		return ^id(id self, CGRect frame, id configuration) {
+			id view = ((id (*)(id, SEL, CGRect, id))orig)(self, sel, frame, configuration);
+			WABApplyWebUserAgent(view, configuration);
+			return view;
+		};
+	});
+	if (!done[1]) done[1] = WABSwap("WKWebView", "initWithCoder:", NO, ^id(IMP orig, SEL sel) {
+		return ^id(id self, id coder) {
+			id view = ((id (*)(id, SEL, id))orig)(self, sel, coder);
+			id configuration = nil;
+			@try { configuration = [view valueForKey:@"configuration"]; } @catch (id ex) {}
+			WABApplyWebUserAgent(view, configuration);
+			return view;
+		};
+	});
+	if (!done[2]) done[2] = WABSwap("WKWebView", "setCustomUserAgent:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, NSString *ua) {
+			NSString *fixed = ua;
+			if (gSpoof) {
+				if ([ua isKindOfClass:[NSString class]] && ua.length) {
+					fixed = WABFixUserAgent(ua);
+				} else {
+					id configuration = nil;
+					@try { configuration = [self valueForKey:@"configuration"]; } @catch (id ex) {}
+					fixed = WABDefaultWebUserAgent(configuration);  // "reset to default" must not bring the real one back
+				}
+			}
+			((void (*)(id, SEL, id))orig)(self, sel, fixed);
+		};
+	});
+}
+
 #pragma mark - Init
 
 static void WABLoadConfig(void) {
-	NSString *version = @WAB_VERSION, *build = @WAB_BUILD, *darwin = @WAB_DARWIN;
+	NSString *version = @WAB_VERSION, *build = @WAB_BUILD, *darwin = @WAB_DARWIN, *cfnetwork = @WAB_CFNETWORK;
 
 	NSArray<NSString *> *parts = [version componentsSeparatedByString:@"."];
 	gFake.majorVersion = parts.count > 0 ? parts[0].integerValue : 0;
@@ -448,12 +536,18 @@ static void WABLoadConfig(void) {
 	gFake.patchVersion = parts.count > 2 ? parts[2].integerValue : 0;
 	gFakeVersion = version;
 	gFakeBuild = build;
+	gFakeCFNetworkVersion = cfnetwork.length ? (CFStringRef)CFBridgingRetain([cfnetwork copy]) : NULL;
 	strlcpy(gFakeBuildC, build.UTF8String, sizeof(gFakeBuildC));
 	strlcpy(gFakeDarwinC, darwin.UTF8String, sizeof(gFakeDarwinC));
 
 	// Only ever raise the version; on a newer real OS leave reporting alone.
 	NSOperatingSystemVersion real = [[NSProcessInfo processInfo] operatingSystemVersion];
 	gSpoof = gFake.majorVersion > 0 && WABCompare(real, gFake) == NSOrderedAscending;
+
+	gRealDotted = real.patchVersion ? [NSString stringWithFormat:@"%ld.%ld.%ld", (long)real.majorVersion, (long)real.minorVersion, (long)real.patchVersion]
+	                                : [NSString stringWithFormat:@"%ld.%ld", (long)real.majorVersion, (long)real.minorVersion];
+	gRealUnderscored = [gRealDotted stringByReplacingOccurrencesOfString:@"." withString:@"_"];
+	gFakeUnderscored = [gFakeVersion stringByReplacingOccurrencesOfString:@"." withString:@"_"];
 }
 
 %ctor {
@@ -488,13 +582,16 @@ static void WABLoadConfig(void) {
 			MSHookFunction((void *)uname, (void *)hook_uname, (void **)&orig_uname);
 			MSHookFunction((void *)CFPropertyListCreateWithData, (void *)hook_CFPropertyListCreateWithData,
 			               (void **)&orig_CFPropertyListCreateWithData);
+			MSHookFunction((void *)CFBundleGetValueForInfoDictionaryKey, (void *)hook_CFBundleGetValueForInfoDictionaryKey,
+			               (void **)&orig_CFBundleGetValueForInfoDictionaryKey);
 
 			WABHookExport("METAAvailabilityIsIOSVersionEquivalentAvailable", (void *)hook_METAAvailability, (void **)&orig_METAAvailability);
 			WABHookExport("METAOSBuildIsAtLeastiOSMajorVersion", (void *)hook_METAOSBuildIsAtLeast, (void **)&orig_METAOSBuildIsAtLeast);
 
 			// Resolve the protobuf accessors now so the first login is covered; retry once the app is running.
 			WABInstallReportingHooks(YES);
-			dispatch_async(dispatch_get_main_queue(), ^{ WABInstallReportingHooks(YES); });
+			WABInstallWebViewHooks();
+			dispatch_async(dispatch_get_main_queue(), ^{ WABInstallReportingHooks(YES); WABInstallWebViewHooks(); });
 		}
 		WABInstallExpiryHooks();
 		WABInstallJailbreakHooks();
