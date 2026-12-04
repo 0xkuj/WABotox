@@ -17,15 +17,30 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach-o/getsect.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #import <stdatomic.h>
 #import <substrate.h>
 #if __has_feature(ptrauth_calls)
 #import <ptrauth.h>
+#endif
+
+#ifndef WAB_DEBUG
+#define WAB_DEBUG 0
+#endif
+
+#ifndef WAB_TWEAK_VERSION
+#define WAB_TWEAK_VERSION "1.1.4"
 #endif
 
 #ifndef WAB_VERSION
@@ -56,6 +71,44 @@ static CFStringRef gFakeCFNetworkVersion;
 static __thread int gTruth;     // >0 while an availability helper runs
 // For the in-app browser user agent ("CPU iPhone OS 17_1_1"), which WebKit builds itself.
 static NSString *gRealDotted, *gRealUnderscored, *gFakeUnderscored;
+
+#pragma mark - Logging
+
+// Off in release builds. Build with WAB_DEBUG=1 to write
+//   <app container>/Library/Caches/WABotox.log
+// which proves injection, which hooks landed and which alert was suppressed.
+static int gSuppressedAlerts;
+
+#if WAB_DEBUG
+static char gLogPath[PATH_MAX];
+static FILE *gLogFP;
+
+static void WABLogOpen(void) {
+	const char *home = getenv("HOME");
+	if (!home) return;
+	snprintf(gLogPath, sizeof(gLogPath), "%s/Library/Caches/WABotox.log", home);
+	struct stat st;
+	if (stat(gLogPath, &st) == 0 && st.st_size > 512 * 1024) unlink(gLogPath);
+	gLogFP = fopen(gLogPath, "a");
+}
+
+static void WABLog(const char *fmt, ...) {
+	if (!gLogFP) return;
+	time_t now = time(NULL);
+	struct tm tmv;
+	localtime_r(&now, &tmv);
+	fprintf(gLogFP, "[%02d:%02d:%02d] ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(gLogFP, fmt, ap);
+	va_end(ap);
+	fputc('\n', gLogFP);
+	fflush(gLogFP);
+}
+#else
+static inline void WABLogOpen(void) {}
+static inline void WABLog(const char *fmt, ...) { (void)fmt; }
+#endif
 
 #pragma mark - Caller filtering
 
@@ -244,14 +297,18 @@ static CFTypeRef hook_CFBundleGetValueForInfoDictionaryKey(CFBundleRef bundle, C
 	return orig_CFBundleGetValueForInfoDictionaryKey(bundle, key);
 }
 
-#pragma mark - Availability helpers stay truthful
+#pragma mark - Availability helpers
 
+// Meta's own availability helpers. Kept truthful so the app's feature gating keeps working,
+// but logged (first calls only) because they are a known candidate for the OS-deprecation gate.
 typedef long (*WABGenericFn)(long, long, long, long, long, long, long, long);
 static WABGenericFn orig_METAAvailability;
 static long hook_METAAvailability(long a, long b, long c, long d, long e, long f, long g, long h) {
 	gTruth++;
 	long r = orig_METAAvailability(a, b, c, d, e, f, g, h);
 	gTruth--;
+	static _Atomic int logged;
+	if (atomic_fetch_add(&logged, 1) < 20) WABLog("METAAvailability(%ld) -> %ld", a, r);
 	return r;
 }
 static WABGenericFn orig_METAOSBuildIsAtLeast;
@@ -259,19 +316,58 @@ static long hook_METAOSBuildIsAtLeast(long a, long b, long c, long d, long e, lo
 	gTruth++;
 	long r = orig_METAOSBuildIsAtLeast(a, b, c, d, e, f, g, h);
 	gTruth--;
+	static _Atomic int logged;
+	if (atomic_fetch_add(&logged, 1) < 40) WABLog("METAOSBuildIsAtLeast(%ld, %ld) -> %ld", a, b, r);
 	return r;
+}
+
+// Swift's `#available(iOS 15.5, *)` never reaches NSProcessInfo: it lands in dyld's
+// _availability_version_check, which the first version of this tweak deliberately left truthful.
+// That is the one gate a primitive-level spoof cannot see, so it is answered here - capped at
+// WAB_AVAIL_CAP_* on purpose: claiming iOS 27 would unlock code paths whose APIs do not exist
+// on the real OS and crash the app.
+#ifndef WAB_AVAIL_CAP_MAJOR
+#define WAB_AVAIL_CAP_MAJOR 15
+#endif
+#ifndef WAB_AVAIL_CAP_MINOR
+#define WAB_AVAIL_CAP_MINOR 5
+#endif
+
+typedef struct { uint32_t platform; uint32_t version; } WABBuildVersion;
+static bool (*orig_availabilityCheck)(uint32_t, WABBuildVersion *);
+static bool hook_availabilityCheck(uint32_t count, WABBuildVersion *versions) {
+	bool r = orig_availabilityCheck ? orig_availabilityCheck(count, versions) : true;
+	if (r || !gSpoof || gTruth != 0 || !versions || count == 0) return r;
+	if (!(WABCallerKind(__builtin_return_address(0)) & WABCallerApp)) return r;
+	for (uint32_t i = 0; i < count; i++) {
+		if (versions[i].platform != 2) return r;  // PLATFORM_IOS only
+		uint32_t major = versions[i].version >> 16;
+		uint32_t minor = (versions[i].version >> 8) & 0xFF;
+		if (major > WAB_AVAIL_CAP_MAJOR || (major == WAB_AVAIL_CAP_MAJOR && minor > WAB_AVAIL_CAP_MINOR))
+			return r;
+	}
+	static _Atomic int logged;
+	if (atomic_fetch_add(&logged, 1) < 20)
+		WABLog("availability spoof hit: first request %u.%u -> true", versions[0].version >> 16, (versions[0].version >> 8) & 0xFF);
+	return true;
 }
 
 // Never patch a symbol that is only a `b <shared stub>` thunk: the target is folded with unrelated code.
 static BOOL WABHookExport(const char *symbol, void *replacement, void **orig) {
 	void *p = dlsym(RTLD_DEFAULT, symbol);
-	if (!p) return NO;
+	if (!p) {
+		WABLog("export missing: %s", symbol);
+		return NO;
+	}
 #if __has_feature(ptrauth_calls)
 	uint32_t insn = *(const uint32_t *)ptrauth_strip(p, ptrauth_key_function_pointer);
 #else
 	uint32_t insn = *(const uint32_t *)p;
 #endif
-	if ((insn & 0xFC000000) == 0x14000000) return NO;
+	if ((insn & 0xFC000000) == 0x14000000) {
+		WABLog("export is a thunk, skipped: %s", symbol);
+		return NO;
+	}
 	MSHookFunction(p, replacement, orig);
 	return YES;
 }
@@ -324,13 +420,61 @@ static BOOL WABHookExport(const char *symbol, void *replacement, void **orig) {
 %end
 
 // The server can push an earlier expiration date (<client_expiration t=.../>); it is kept in
-// preferences under this key and read back at launch. Pretend it was never stored.
+// preferences under this key and read back at launch. Pretend it was never stored - and do the
+// same for every sibling key, because WhatsApp moves the storage between releases.
+static BOOL WABIsExpirationKey(NSString *key) {
+	if (![key isKindOfClass:[NSString class]] || !key.length) return NO;
+	static NSString *tokens[] = {
+		@"appExpiration", @"app_expiration", @"ExpirationDeviceDate", @"expirationDeviceDate",
+		@"BuildExpired", @"buildExpired", @"build_expired", @"ExpiredBuild", @"expiredBuild",
+		@"clientExpiration", @"client_expiration", @"ServerBuildExpire",
+	};
+	for (size_t i = 0; i < sizeof(tokens) / sizeof(*tokens); i++)
+		if ([key rangeOfString:tokens[i]].location != NSNotFound) return YES;
+	return NO;
+}
+
 %hook NSUserDefaults
 - (id)objectForKey:(NSString *)key {
-	if (key.length == 33 && [key isEqualToString:@"appExpirationDeviceDateFromServer"]) return nil;
+	if (WABIsExpirationKey(key)) {
+		WABLog("prefs: objectForKey(%s) -> nil", key.UTF8String);
+		return nil;
+	}
+	return %orig;
+}
+- (NSString *)stringForKey:(NSString *)key {
+	if (WABIsExpirationKey(key)) return nil;
+	return %orig;
+}
+- (NSDictionary *)dictionaryForKey:(NSString *)key {
+	if (WABIsExpirationKey(key)) return nil;
+	return %orig;
+}
+- (NSArray *)arrayForKey:(NSString *)key {
+	if (WABIsExpirationKey(key)) return nil;
+	return %orig;
+}
+- (BOOL)boolForKey:(NSString *)key {
+	if (WABIsExpirationKey(key)) return NO;
+	return %orig;
+}
+- (NSInteger)integerForKey:(NSString *)key {
+	if (WABIsExpirationKey(key)) return 0;
 	return %orig;
 }
 %end
+
+// Same values can be reached through CFPreferences (used by the extensions and by C++ code).
+static CFPropertyListRef (*orig_CFPreferencesCopyAppValue)(CFStringRef, CFStringRef);
+static CFPropertyListRef hook_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef appID) {
+	CFPropertyListRef r = orig_CFPreferencesCopyAppValue(key, appID);
+	if (r && key && CFGetTypeID(key) == CFStringGetTypeID() &&
+	    WABIsExpirationKey((__bridge NSString *)key)) {
+		CFRelease(r);
+		return NULL;
+	}
+	return r;
+}
 
 #pragma mark - WhatsApp-specific hooks
 
@@ -348,8 +492,10 @@ static Method WABFindMethod(Class cls, SEL sel, Class *owner) {
 	return NULL;
 }
 
+static Class WABSafeClassNamed(const char *name);
+
 static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolve, id (^make)(IMP orig, SEL sel)) {
-	Class cls = objc_getClass(className);
+	Class cls = WABSafeClassNamed(className);
 	if (!cls) return NO;
 	SEL sel = sel_registerName(selName);
 	Method m = WABFindMethod(cls, sel, NULL);
@@ -359,6 +505,247 @@ static BOOL WABSwap(const char *className, const char *selName, BOOL allowResolv
 	IMP repl = imp_implementationWithBlock(make(orig, sel));
 	if (!class_addMethod(cls, sel, repl, method_getTypeEncoding(m))) method_setImplementation(m, repl);
 	return YES;
+}
+
+#pragma mark - Class-agnostic sweep
+
+// WhatsApp renames and re-homes classes between releases. A hook pinned to "WARootViewController"
+// stops existing the day the method moves to another class, and nothing in the app reports it.
+// Everything below matches by selector name across every loaded class instead.
+
+#define WAB_MAX_HOOK_KEYS 512
+typedef struct { Class cls; SEL sel; } WABHookKey;
+static WABHookKey gHookedKeys[WAB_MAX_HOOK_KEYS];
+static _Atomic int gHookedKeyCount;
+static _Atomic int gHookInstallCount;
+
+static BOOL WABClaimHook(Class cls, SEL sel) {
+	int n = atomic_load(&gHookedKeyCount);
+	for (int i = 0; i < n; i++)
+		if (gHookedKeys[i].cls == cls && gHookedKeys[i].sel == sel) return NO;
+	if (n >= WAB_MAX_HOOK_KEYS) return NO;
+	gHookedKeys[n].cls = cls;
+	gHookedKeys[n].sel = sel;
+	atomic_store(&gHookedKeyCount, n + 1);
+	atomic_fetch_add(&gHookInstallCount, 1);
+	return YES;
+}
+
+static BOOL WABNameMatchesAny(const char *name, const char *const *pats, size_t n) {
+	for (size_t i = 0; i < n; i++)
+		if (strstr(name, pats[i])) return YES;
+	return NO;
+}
+
+// Kill a method according to its own return type, so the same selector works wherever it lives.
+static BOOL WABKillMethod(Class cls, Method m, BOOL shouldReturn) {
+	SEL sel = method_getName(m);
+	char ret[8] = {0};
+	method_getReturnType(m, ret, sizeof(ret));
+	IMP repl = NULL;
+	if (ret[0] == 'v') {
+		repl = imp_implementationWithBlock(^(id self) {});
+	} else if (ret[0] == 'B') {
+		repl = imp_implementationWithBlock(^BOOL(id self) { return shouldReturn; });
+	} else if (ret[0] == 'c') {
+		repl = imp_implementationWithBlock(^char(id self) { return shouldReturn ? 1 : 0; });
+	} else {
+		WABLog("skipped (return %s): -[%s %s]", ret, class_getName(cls), sel_getName(sel));
+		return NO;
+	}
+	if (!WABClaimHook(cls, sel)) return NO;
+	method_setImplementation(m, repl);
+	WABLog("hook -[%s %s]", class_getName(cls), sel_getName(sel));
+	return YES;
+}
+
+static const char *const kWABExpirySelectors[] = {
+	"isBuildExpired", "isPrimaryBuildExpired", "setBuildExpired:", "setBuildExpiredByServer:",
+	"transitionToExpiredBuildStateIfNeeded",
+	"showWarningIfBuildExpiredFrom:", "showWarningIfBuildExpiredFrom:appExpirationDate:",
+};
+
+static const char *const kWABExpiryPatterns[] = {
+	"BuildExpired", "buildExpired", "ExpiredBuild", "expiredBuild",
+	"OSVersionCompatible", "osVersionCompatible", "OSCompatible", "osCompatible", "OsCompatible",
+	"OSDeprecat", "osDeprecat", "DeprecationBanner", "deprecationBanner",
+	"OSVersionSupported", "osVersionSupported", "SupportedOSVersion", "supportedOSVersion",
+	"isSupportedOS", "isSupportedOs",
+};
+
+static const char *const kWABReportingClasses[] = {
+	"UserAgent", "ClientPayload", "ClientInfo", "DeviceInfo", "AppInfo",
+};
+
+// Inspects one class that is already realised. See WABSweepAppImages for how classes are chosen.
+static void WABSweepClass(Class cls) {
+	const char *clsName = class_getName(cls);
+	BOOL reportingClass = WABNameMatchesAny(clsName, kWABReportingClasses,
+	                                         sizeof(kWABReportingClasses) / sizeof(*kWABReportingClasses));
+	unsigned int mcount = 0;
+	Method *methods = class_copyMethodList(cls, &mcount);
+	if (!methods) return;
+	for (unsigned int j = 0; j < mcount; j++) {
+		const char *selName = sel_getName(method_getName(methods[j]));
+
+		// Expired-build state machine, anywhere it lives.
+		if (WABNameMatchesAny(selName, kWABExpirySelectors, sizeof(kWABExpirySelectors) / sizeof(*kWABExpirySelectors)) ||
+		    WABNameMatchesAny(selName, kWABExpiryPatterns, sizeof(kWABExpiryPatterns) / sizeof(*kWABExpiryPatterns))) {
+			WABKillMethod(cls, methods[j], NO);
+			continue;
+		}
+
+		// Reporting setters: the login payload / telemetry must carry the spoofed version.
+		if (reportingClass && gSpoof &&
+		    (strcmp(selName, "setOsVersion:") == 0 || strcmp(selName, "setOsBuildNumber:") == 0 ||
+		     strcmp(selName, "setOsVersionString:") == 0)) {
+			BOOL isVersion = strcmp(selName, "setOsBuildNumber:") != 0;
+			if (!WABClaimHook(cls, method_getName(methods[j]))) continue;
+			IMP orig = method_getImplementation(methods[j]);
+			SEL sel = method_getName(methods[j]);
+			NSString *fixed = isVersion ? gFakeVersion : gFakeBuild;
+			IMP repl = imp_implementationWithBlock(^(id self, id value) {
+				((void (*)(id, SEL, id))orig)(self, sel, fixed);
+			});
+			method_setImplementation(methods[j], repl);
+			WABLog("hook -[%s %s] -> %s", clsName, selName, fixed.UTF8String);
+		}
+	}
+	free(methods);
+}
+
+// 1.1.1 still crashed (WABotox+0x81ac -> objc_getClass -> look_up_class -> Swift metadata
+// initialisation -> pc=0). objc_getClass() on a name REALISES that class, and for a Swift class
+// realisation runs its metadata initialiser. WhatsApp ships Swift classes that are never touched on
+// an old iOS because their superclass / field types come from frameworks or symbols that only exist
+// on newer iOS (weak imports resolve to NULL there). Realising one of those by name jumps to NULL.
+// Doing it 2 s after launch instead of during dyld init did not change that.
+//
+// 1.1.2 reads each app image's __objc_classlist directly and never asks the runtime to realise a
+// class it has not realised itself:
+//   - an already-realised class (RW_REALIZED) is safe to inspect, Swift or not;
+//   - an unrealised pure Objective-C class is safe to realise (no Swift metadata involved);
+//   - an unrealised Swift class (FAST_IS_SWIFT_LEGACY / FAST_IS_SWIFT_STABLE) is skipped. Later
+//     sweeps pick it up once the app has realised it on its own.
+#define WAB_FAST_IS_SWIFT_MASK 0x3UL
+#define WAB_FAST_DATA_MASK 0x00007ffffffffff8UL
+#define WAB_RW_REALIZED (1U << 31)
+
+typedef struct {
+	uintptr_t isa, superclass, cache, mask, bits;
+} WABRawClass;
+
+static uintptr_t WABStripPtr(uintptr_t p) {
+#if __has_feature(ptrauth_calls)
+	return (uintptr_t)ptrauth_strip((void *)p, ptrauth_key_asda);
+#else
+	return p;
+#endif
+}
+
+// 1 = safe to hand to the runtime, 0 = leave alone.
+static int WABRawClassIsSafe(const WABRawClass *raw, int *outSwift) {
+	if (!raw) return 0;
+	uintptr_t bits = raw->bits;
+	int isSwift = (bits & WAB_FAST_IS_SWIFT_MASK) != 0;
+	if (outSwift) *outSwift = isSwift;
+	uintptr_t data = WABStripPtr(bits) & WAB_FAST_DATA_MASK;
+	if (!data) return 0;
+	uint32_t flags = *(const volatile uint32_t *)data;
+	if (flags & WAB_RW_REALIZED) return 1;   // the runtime already did it; nothing will be initialised
+	return isSwift ? 0 : 1;
+}
+
+static const WABRawClass *const *WABClassListForImage(const struct mach_header *mh, size_t *count) {
+	unsigned long size = 0;
+	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+	uint8_t *p = getsectiondata(mh64, "__DATA_CONST", "__objc_classlist", &size);
+	if (!p) p = getsectiondata(mh64, "__DATA", "__objc_classlist", &size);
+	if (!p) p = getsectiondata(mh64, "__DATA_DIRTY", "__objc_classlist", &size);
+	*count = p ? size / sizeof(void *) : 0;
+	return (const WABRawClass *const *)p;
+}
+
+// Returns the class only when it is realised (or was safely realised here), otherwise Nil.
+// Never realises a Swift class.
+static Class WABUsableClass(const WABRawClass *raw, int *outSwift) {
+	if (!WABRawClassIsSafe(raw, outSwift)) return Nil;
+	uintptr_t data = WABStripPtr(raw->bits) & WAB_FAST_DATA_MASK;
+	uint32_t flags = *(const volatile uint32_t *)data;
+	if (flags & WAB_RW_REALIZED) return (__bridge Class)(void *)raw;
+	// Unrealised plain Objective-C class: class_getName / class_copyMethodList need it realised.
+	// Realising Objective-C runs no Swift metadata code and no +initialize.
+	const char *name = (const char *)WABStripPtr(*(const uintptr_t *)(data + 24));
+	if (!name) return Nil;
+	Class cls = objc_getClass(name);
+	return ((__bridge void *)cls == (void *)raw) ? cls : Nil;
+}
+
+static void WABSweepAppImages(void) {
+	if (!gBundleDirLen) return;
+	uint32_t images = _dyld_image_count();
+	int swept = 0, objcClasses = 0, swiftSeen = 0, swiftSkipped = 0;
+	for (uint32_t i = 0; i < images; i++) {
+		const char *path = _dyld_get_image_name(i);
+		const struct mach_header *mh = _dyld_get_image_header(i);
+		if (!path || !mh) continue;
+		const char *norm = WABNormPath(path);
+		if (strncmp(norm, gBundleDir, gBundleDirLen) != 0 || norm[gBundleDirLen] != '/') continue;
+		size_t count = 0;
+		const WABRawClass *const *list = WABClassListForImage(mh, &count);
+		for (size_t k = 0; k < count; k++) {
+			const WABRawClass *raw = (const WABRawClass *)WABStripPtr((uintptr_t)list[k]);
+			if (!raw) continue;
+			int isSwift = 0;
+			Class cls = WABUsableClass(raw, &isSwift);
+			if (isSwift) swiftSeen++;
+			if (!cls) { if (isSwift) swiftSkipped++; continue; }
+			if (!isSwift) objcClasses++;
+			WABSweepClass(cls);
+		}
+		swept++;
+	}
+	WABLog("image sweep: %d images, %d objc classes, %d swift (%d unrealised skipped), %d hooks installed",
+	       swept, objcClasses, swiftSeen, swiftSkipped, atomic_load(&gHookInstallCount));
+}
+
+// The explicit hooks below name their classes. Resolve those names through the same classlist
+// instead of objc_getClass(), so a name that happens to be an unrealised Swift class is skipped
+// rather than initialised.
+static Class WABSafeClassNamed(const char *name) {
+	// Classes outside the app bundle (UIKit, WebKit) are system Objective-C classes.
+	if (strncmp(name, "UI", 2) == 0 || strncmp(name, "WK", 2) == 0 || strncmp(name, "NS", 2) == 0)
+		return objc_getClass(name);
+	if (!gBundleDirLen) return Nil;
+	uint32_t images = _dyld_image_count();
+	for (uint32_t i = 0; i < images; i++) {
+		const char *path = _dyld_get_image_name(i);
+		const struct mach_header *mh = _dyld_get_image_header(i);
+		if (!path || !mh) continue;
+		const char *norm = WABNormPath(path);
+		if (strncmp(norm, gBundleDir, gBundleDirLen) != 0 || norm[gBundleDirLen] != '/') continue;
+		size_t count = 0;
+		const WABRawClass *const *list = WABClassListForImage(mh, &count);
+		for (size_t k = 0; k < count; k++) {
+			const WABRawClass *raw = (const WABRawClass *)WABStripPtr((uintptr_t)list[k]);
+			if (!raw) continue;
+			uintptr_t data = WABStripPtr(raw->bits) & WAB_FAST_DATA_MASK;
+			if (!data) continue;
+			uint32_t flags = *(const volatile uint32_t *)data;
+			const char *clsName = NULL;
+			if (flags & WAB_RW_REALIZED) {
+				clsName = class_getName((__bridge Class)(void *)raw);
+			} else {
+				// class_ro_t: flags, instanceStart, instanceSize, reserved, ivarLayout, name
+				clsName = (const char *)WABStripPtr(*(const uintptr_t *)(data + 24));
+			}
+			if (!clsName || strcmp(clsName, name) != 0) continue;
+			Class usable = WABUsableClass(raw, NULL);
+			if (!usable) WABLog("explicit hook skipped (unrealised swift class): %s", name);
+			return usable;
+		}
+	}
+	return Nil;
 }
 
 static void WABInstallExpiryHooks(void) {
@@ -393,6 +780,145 @@ static void WABInstallExpiryHooks(void) {
 	WABSwap("WARootViewController", "showWarningIfBuildExpiredFrom:", NO, noop1);
 	WABSwap("WARootViewController", "showWarningIfBuildExpiredFrom:appExpirationDate:", NO, noop2);
 	WABSwap("WADeprecationBanner", "isEligible", NO, returnNO);
+
+}
+
+#pragma mark - Alert suppression
+
+// Last line of defence: the deprecation nag is a normal UIAlertController. If the state machine
+// above did not stop it (server-pushed text, new gate), drop it here and record the exact text.
+static BOOL WABStringLooksDeprecated(NSString *s) {
+	if (![s isKindOfClass:[NSString class]] || !s.length) return NO;
+	static NSString *tokens[] = {
+		@"停止支持", @"不再支持", @"最新版本的 iOS", @"最新版本的iOS",
+		@"no longer support", @"update to the latest version of ios", @"requires a newer version of ios",
+		@"is no longer supported",
+	};
+	for (size_t i = 0; i < sizeof(tokens) / sizeof(*tokens); i++)
+		if ([s rangeOfString:tokens[i] options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+	return NO;
+}
+
+static BOOL WABIsExpirationUI(id vc) {
+	if (!vc) return NO;
+	NSString *name = NSStringFromClass([vc class]);
+	if ([name rangeOfString:@"Expired" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+	    [name rangeOfString:@"Deprecat" options:NSCaseInsensitiveSearch].location != NSNotFound)
+		return YES;
+	Class alertClass = objc_getClass("UIAlertController");
+	if (!alertClass || ![vc isKindOfClass:alertClass]) return NO;
+	NSString *title = nil, *message = nil;
+	@try {
+		title = [vc valueForKey:@"title"];
+		message = [vc valueForKey:@"message"];
+	} @catch (id ex) {}
+	return WABStringLooksDeprecated(title) || WABStringLooksDeprecated(message);
+}
+
+static void WABInstallAlertHooks(void) {
+	static BOOL done;
+	if (done) return;
+	done = YES;
+	WABSwap("UIViewController", "presentViewController:animated:completion:", NO, ^id(IMP orig, SEL sel) {
+		return ^(id self, id vc, BOOL animated, id completion) {
+			if (WABIsExpirationUI(vc)) {
+				gSuppressedAlerts++;
+				NSString *title = nil, *message = nil;
+				@try { title = [vc valueForKey:@"title"]; message = [vc valueForKey:@"message"]; } @catch (id ex) {}
+				const char *titleC = [title isKindOfClass:[NSString class]] ? title.UTF8String : "";
+				const char *messageC = [message isKindOfClass:[NSString class]] ? message.UTF8String : "";
+				WABLog("suppressed expiration UI #%d: %s | %s | %s", gSuppressedAlerts,
+				       NSStringFromClass([vc class]).UTF8String, titleC ?: "", messageC ?: "");
+				if (completion) ((void (^)(void))completion)();
+				return;
+			}
+			((void (*)(id, SEL, id, BOOL, id))orig)(self, sel, vc, animated, completion);
+		};
+	});
+	WABLog("alert hooks installed");
+}
+
+#pragma mark - Deprecated-platform cutoff (the real gate)
+
+// Empirically established on WhatsApp 26.46.74 / iOS 15.1.1:
+//   WAIsAfterDeprecatedPlatformCutoffDate() returned 1 on a device whose clock is past
+//   WADeprecatedPlatformCutOffDate() = 817754400 (CFAbsoluteTime) = 2026-11-30 18:00 UTC.
+// Forcing it to 0 removed the "you cannot send messages, WhatsApp no longer supports your
+// phone" footer immediately, while sending had already been working. It is a DATE gate, not an
+// OS-version gate - which is why spoofing the reported OS version never helped.
+//
+// Neither symbol is in the export trie (dlsym fails), so the address is resolved from the
+// image's LC_SYMTAB by name. That survives Meta renaming classes and keeps working after
+// updates as long as the symbol exists.
+static int (*orig_WAIsAfterDeprecatedPlatformCutoffDate)(void);
+static int hook_WAIsAfterDeprecatedPlatformCutoffDate(void) {
+	int real = orig_WAIsAfterDeprecatedPlatformCutoffDate ? orig_WAIsAfterDeprecatedPlatformCutoffDate() : 1;
+	static _Atomic int logged;
+	if (atomic_fetch_add(&logged, 1) < 5)
+		WABLog("deprecated-platform cutoff: original=%d -> 0", real);
+	return 0;
+}
+
+// Returns the runtime address of `symName` defined in an image whose path ends with `imageSuffix`.
+// symoff/stroff are FILE offsets into __LINKEDIT, so they are translated through __LINKEDIT's
+// vmaddr/fileoff (not added to the header: that only works when __DATA has no zero-fill gap).
+static void *WABFindSymbolInImage(const char *imageSuffix, const char *symName) {
+	size_t suffixLen = strlen(imageSuffix);
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *path = _dyld_get_image_name(i);
+		if (!path) continue;
+		size_t len = strlen(path);
+		if (len < suffixLen || strcmp(path + len - suffixLen, imageSuffix) != 0) continue;
+		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		if (!mh || mh->magic != MH_MAGIC_64) continue;
+		intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+
+		const struct symtab_command *symtab = NULL;
+		const struct segment_command_64 *linkedit = NULL;
+		const struct load_command *lc = (const struct load_command *)(mh + 1);
+		for (uint32_t c = 0; c < mh->ncmds; c++,
+		     lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+			if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
+			else if (lc->cmd == LC_SEGMENT_64 &&
+			         strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT) == 0)
+				linkedit = (const struct segment_command_64 *)lc;
+		}
+		if (!symtab || !linkedit || !symtab->nsyms) continue;
+
+		uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+		const struct nlist_64 *syms = (const struct nlist_64 *)(base + symtab->symoff);
+		const char *strs = (const char *)(base + symtab->stroff);
+		for (uint32_t s = 0; s < symtab->nsyms; s++) {
+			uint32_t strx = syms[s].n_un.n_strx;
+			if (!strx || strx >= symtab->strsize) continue;
+			if ((syms[s].n_type & N_STAB) || (syms[s].n_type & N_TYPE) != N_SECT) continue;
+			if (strcmp(strs + strx, symName) != 0) continue;
+			return (void *)(syms[s].n_value + slide);
+		}
+	}
+	return NULL;
+}
+
+static BOOL WABTryInstallDeprecatedPlatformHook(void) {
+	static _Atomic int installed;
+	if (atomic_load(&installed)) return YES;
+	const char *image = "/SharedModules.framework/SharedModules";
+	void *p = WABFindSymbolInImage(image, "_WAIsAfterDeprecatedPlatformCutoffDate");
+	if (!p) return NO;
+	if (atomic_exchange(&installed, 1)) return YES;
+	MSHookFunction(p, (void *)hook_WAIsAfterDeprecatedPlatformCutoffDate,
+	               (void **)&orig_WAIsAfterDeprecatedPlatformCutoffDate);
+	WABLog("cutoff hook installed at %p", p);
+	return YES;
+}
+
+static void WABInstallDeprecatedPlatformHook(void) {
+	if (WABTryInstallDeprecatedPlatformHook()) return;
+	// SharedModules is normally linked at launch; retry once the app is running in case it is late.
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (!WABTryInstallDeprecatedPlatformHook())
+			WABLog("cutoff symbol not found in SharedModules");
+	});
 }
 
 #pragma mark - Jailbreak reporting
@@ -402,7 +928,7 @@ static WABGenericFn orig_METADeviceAppearsJailbroken;
 static WABGenericFn orig_WAJailbreakFastCheck;
 
 static char WABReturnType(const char *className, const char *selName) {
-	Class cls = objc_getClass(className);
+	Class cls = WABSafeClassNamed(className);
 	Method m = cls ? WABFindMethod(cls, sel_registerName(selName), NULL) : NULL;
 	if (!m) return 0;
 	char buf[8] = {0};
@@ -416,7 +942,7 @@ static void WABInstallJailbreakHooks(void) {
 	// Daily telemetry flag (a double in this build).
 	if (WABReturnType("WamEventDaily", "iphone_jailbroken") == 'd')
 		WABSwap("WamEventDaily", "iphone_jailbroken", NO, ^id(IMP orig, SEL sel) { return ^double(id self) { return 0; }; });
-	Class daily = objc_getClass("WamEventDaily");
+	Class daily = WABSafeClassNamed("WamEventDaily");
 	Method setter = daily ? WABFindMethod(daily, sel_registerName("setIphone_jailbroken:"), NULL) : NULL;
 	if (setter) {
 		char *arg = method_copyArgumentType(setter, 2);
@@ -552,6 +1078,8 @@ static void WABLoadConfig(void) {
 
 %ctor {
 	@autoreleasepool {
+		WABLogOpen();
+		WABLog("---- WABotox %s loaded (pid %d) ----", WAB_TWEAK_VERSION, getpid());
 		// Not _dyld_get_image_name(0): with a jailbreak's injected loader, image 0 is not the app.
 		char exeBuf[PATH_MAX];
 		uint32_t exeLen = sizeof(exeBuf);
@@ -572,6 +1100,8 @@ static void WABLoadConfig(void) {
 		}
 
 		WABLoadConfig();
+		WABLog("bundle %s | real %s -> reporting %s (%s), spoof %d",
+		       gBundleDir, gRealDotted.UTF8String, gFakeVersion.UTF8String, gFakeBuild.UTF8String, gSpoof);
 		%init;
 
 		_dyld_register_func_for_add_image(WABImageAdded);
@@ -588,12 +1118,35 @@ static void WABLoadConfig(void) {
 			WABHookExport("METAAvailabilityIsIOSVersionEquivalentAvailable", (void *)hook_METAAvailability, (void **)&orig_METAAvailability);
 			WABHookExport("METAOSBuildIsAtLeastiOSMajorVersion", (void *)hook_METAOSBuildIsAtLeast, (void **)&orig_METAOSBuildIsAtLeast);
 
+			// Swift `#available` / dyld availability queries coming from the app itself.
+			#define WAB_HOOK_AVAIL(name) do { \
+				void *p = dlsym(RTLD_DEFAULT, name); \
+				if (p) { MSHookFunction(p, (void *)hook_availabilityCheck, (void **)&orig_availabilityCheck); \
+				         WABLog("availability hook: %s @ %p", name, p); } \
+				else WABLog("availability symbol missing: %s", name); \
+			} while (0)
+			WAB_HOOK_AVAIL("_availability_version_check");
+			WAB_HOOK_AVAIL("__availability_version_check");
+
+			MSHookFunction((void *)CFPreferencesCopyAppValue, (void *)hook_CFPreferencesCopyAppValue,
+			               (void **)&orig_CFPreferencesCopyAppValue);
+
 			// Resolve the protobuf accessors now so the first login is covered; retry once the app is running.
 			WABInstallReportingHooks(YES);
 			WABInstallWebViewHooks();
 			dispatch_async(dispatch_get_main_queue(), ^{ WABInstallReportingHooks(YES); WABInstallWebViewHooks(); });
 		}
 		WABInstallExpiryHooks();
+		WABInstallAlertHooks();
 		WABInstallJailbreakHooks();
+		WABInstallDeprecatedPlatformHook();
+
+		// After launch only: 1.1.0 called objc_getClassList() here, which realises every class
+		// inside dyld init and crashed WhatsApp at pc=0. The explicit hooks above and the alert
+		// hook cover the window before the first sweep.
+		for (int i = 1; i <= 3; i++)
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				WABSweepAppImages();
+			});
 	}
 }
